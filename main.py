@@ -3,7 +3,7 @@ import logging
 import os
 import random
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import CommandStart
@@ -17,6 +17,12 @@ from aiogram.types import (
 )
 from openai import AsyncOpenAI
 
+import kai_db
+import kai_proactive
+import kai_reminders
+import kai_stickers
+from kai_voice import Voice
+
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 PROXYAPI_KEY = os.getenv("PROXYAPI_KEY")
 
@@ -26,10 +32,11 @@ ai_client = AsyncOpenAI(
 )
 
 MODEL_NAME = "gpt-4o-mini"
-DB_PATH = "kai_memory.db"
+DB_PATH = os.getenv("KAI_DB_PATH", "kai_memory.db")
 
 logging.basicConfig(level=logging.INFO)
 router = Router()
+voice: Voice | None = None
 
 
 def _parse_iso(ts: str | None) -> datetime | None:
@@ -66,7 +73,6 @@ def init_db():
                 created_at TEXT
             )
         """)
-        # Мягкая миграция, если база уже существовала со старой схемой
         cols = {row[1] for row in conn.execute("PRAGMA table_info(users)")}
         if "last_user_msg" not in cols:
             conn.execute("ALTER TABLE users ADD COLUMN last_user_msg TEXT")
@@ -121,7 +127,6 @@ def upsert_user(
 
 
 def record_user_cadence(user_id: int):
-    """Обновляет средний интервал между сообщениями пользователя, чтобы подстроить частоту пингов."""
     user = get_user(user_id)
     now_dt = datetime.utcnow()
     now_iso = now_dt.isoformat()
@@ -142,7 +147,6 @@ def record_user_cadence(user_id: int):
     new_avg = prev_avg
     if prev_msg_dt:
         gap_hours = (now_dt - prev_msg_dt).total_seconds() / 3600.0
-        # Игнорируем совсем уж микро-паузы (< 1 мин) и огромные провалы (> 168 ч), чтобы не ломать ритм
         if 0.02 <= gap_hours <= 168.0:
             new_avg = round(prev_avg * 0.7 + gap_hours * 0.3, 2)
 
@@ -153,18 +157,6 @@ def record_user_cadence(user_id: int):
                WHERE user_id = ?""",
             (now_iso, now_iso, new_avg, prev_count + 1, user_id),
         )
-
-
-def compute_proactive_threshold_hours(avg_gap_hours: float, msg_count: int) -> float:
-    """
-    Чем чаще человек пишет сам (меньше avg_gap_hours), тем быстрее Кай может написать первым.
-    Но если сообщений совсем мало (< 3), не навязываемся слишком рано.
-    """
-    if msg_count < 3:
-        return 24.0
-    # Например: при среднем интервале 1ч -> порог ~3.5ч; при интервале 12ч -> ~15ч; при интервале 36ч -> ~36ч
-    raw_threshold = avg_gap_hours * 1.15 + 2.0
-    return max(3.0, min(raw_threshold, 48.0))
 
 
 def save_message(user_id: int, role: str, content: str):
@@ -193,7 +185,7 @@ class Onboarding(StatesGroup):
 
 
 # --- СИСТЕМНЫЙ ПРОМПТ КАЯ ---
-def build_system_prompt(lang: str, vibe: str, about: str) -> str:
+def build_system_prompt_from_profile(lang: str, vibe: str, about: str) -> str:
     vibe_desc = {
         "warm": "Максимально тёплый, бережный, поддерживающий друг. Мягко выслушивает, не давит советами, если не просят.",
         "balanced": "Близкий друг с хорошим чувством юмора, живой, честный, может и поддержать, и слегка подшутить в тему.",
@@ -218,8 +210,15 @@ def build_system_prompt(lang: str, vibe: str, about: str) -> str:
     )
 
 
+def build_system_prompt(user_id: int) -> str:
+    user = get_user(user_id)
+    lang = user[1] if user else "ru"
+    vibe = user[2] if user else "balanced"
+    about = user[3] if user else ""
+    return build_system_prompt_from_profile(lang, vibe, about)
+
+
 async def update_long_term_memory(user_id: int):
-    """Периодически обновляет факты о пользователе в `about` на основе последних сообщений."""
     user = get_user(user_id)
     if not user:
         return
@@ -254,32 +253,65 @@ async def update_long_term_memory(user_id: int):
         logging.error(f"Memory update error for {user_id}: {e}")
 
 
-async def generate_kai_reply(user_id: int, extra_instruction: str = "") -> str:
+async def _run_turn(
+    user_id: int,
+    user_text: str,
+    *,
+    extra_instruction: str = "",
+    user_sent_sticker: bool = False,
+):
+    assert voice is not None
+    kai_proactive.on_user_message(user_id)
+    record_user_cadence(user_id)
+    save_message(user_id, "user", user_text)
+
     user = get_user(user_id)
     lang = user[1] if user else "ru"
-    vibe = user[2] if user else "balanced"
-    about = user[3] if user else ""
+    msg_count = int(user[7] or 0) if user else 0
+    if msg_count % 4 == 0:
+        asyncio.create_task(update_long_term_memory(user_id))
 
-    messages = [{"role": "system", "content": build_system_prompt(lang, vibe, about)}]
-    messages.extend(get_recent_messages(user_id, limit=18))
-    if extra_instruction:
-        messages.append({"role": "system", "content": extra_instruction})
+    hint = await kai_reminders.handle(voice, user_id, user_text) if not user_sent_sticker else None
+
+    task = hint or extra_instruction or (
+        "Ответь на последнее сообщение друга в чате естественно и по-человечески."
+        if lang == "ru"
+        else "Reply naturally and like a close friend to the latest message in chat."
+    )
+
+    await asyncio.sleep(random.uniform(0.8, 1.8))
 
     try:
-        resp = await ai_client.chat.completions.create(
-            model=MODEL_NAME,
-            messages=messages,
+        raw_reply = await voice.say(
+            user_id,
+            task,
+            stickers=True,
             temperature=0.85,
             max_tokens=320,
         )
-        return resp.choices[0].message.content.strip()
+        clean_reply, tag = kai_stickers.split_tag(raw_reply)
+        if not clean_reply:
+            clean_reply = (
+                "Слушай, у меня тут связь на секунду дёрнулась. Повтори, плз?"
+                if lang == "ru"
+                else "Hey, my connection glitched for a second. Say that again?"
+            )
+            tag = None
     except Exception as e:
         logging.error(f"AI error: {e}")
-        return (
+        clean_reply = (
             "Слушай, у меня тут связь на секунду дёрнулась. Повтори, плз?"
             if lang == "ru"
             else "Hey, my connection glitched for a second. Say that again?"
         )
+        tag = None
+
+    await voice.send(
+        user_id,
+        clean_reply,
+        sticker_tag=tag,
+        user_sent_sticker=user_sent_sticker,
+    )
 
 
 # --- ОНБОРДИНГ ---
@@ -287,6 +319,7 @@ async def generate_kai_reply(user_id: int, extra_instruction: str = "") -> str:
 async def cmd_start(message: Message, state: FSMContext):
     await state.clear()
     upsert_user(message.from_user.id, reset_proactive=True)
+    kai_proactive.on_user_message(message.from_user.id)
 
     kb = InlineKeyboardMarkup(
         inline_keyboard=[
@@ -333,6 +366,7 @@ async def process_about(message: Message, state: FSMContext):
     about_text = message.text or ""
 
     upsert_user(user_id, about=about_text, reset_proactive=True)
+    kai_proactive.on_user_message(user_id)
     record_user_cadence(user_id)
     save_message(user_id, "user", about_text)
 
@@ -361,6 +395,7 @@ async def process_about(message: Message, state: FSMContext):
 
 @router.callback_query(Onboarding.waiting_vibe, F.data.startswith("vibe_"))
 async def process_vibe(callback: CallbackQuery, state: FSMContext):
+    assert voice is not None
     vibe = callback.data.split("_")[1]
     user_id = callback.from_user.id
     upsert_user(user_id, vibe=vibe, reset_proactive=True)
@@ -370,93 +405,56 @@ async def process_vibe(callback: CallbackQuery, state: FSMContext):
     await callback.bot.send_chat_action(chat_id=user_id, action="typing")
     await asyncio.sleep(random.uniform(1.5, 3.0))
 
-    reply = await generate_kai_reply(
+    raw_reply = await voice.say(
         user_id,
-        extra_instruction="Пользователь только что закончил знакомство. Тепло и естественно отреагируй на то, что он рассказал о себе, и продолжи разговор.",
+        "Пользователь только что закончил знакомство. Тепло и естественно отреагируй на то, что он рассказал о себе, и продолжи разговор.",
+        stickers=True,
+        temperature=0.85,
+        max_tokens=320,
     )
-    save_message(user_id, "assistant", reply)
-    await callback.message.edit_text(reply)
+    clean_reply, tag = kai_stickers.split_tag(raw_reply)
+    await callback.message.edit_text(clean_reply or "Рад познакомиться! Рассказывай, что сейчас на душе.")
+    if clean_reply:
+        save_message(user_id, "assistant", clean_reply)
+    await kai_stickers.maybe_send(callback.bot, user_id, tag)
 
 
 # --- ОСНОВНОЙ ДИАЛОГ ---
+@router.message(F.sticker)
+async def handle_sticker(message: Message):
+    desc = kai_stickers.describe_incoming(message.sticker)
+    await _run_turn(message.from_user.id, desc, user_sent_sticker=True)
+
+
 @router.message(F.text)
 async def handle_chat(message: Message, state: FSMContext):
-    user_id = message.from_user.id
-    record_user_cadence(user_id)
-    save_message(user_id, "user", message.text)
-
-    user = get_user(user_id)
-    msg_count = int(user[7] or 0) if user else 0
-    if msg_count % 4 == 0:
-        asyncio.create_task(update_long_term_memory(user_id))
-
-    await asyncio.sleep(random.uniform(1.0, 2.5))
-    await message.bot.send_chat_action(chat_id=user_id, action="typing")
-
-    reply = await generate_kai_reply(user_id)
-
-    typing_delay = min(max(len(reply) * 0.03, 1.5), 5.0)
-    await asyncio.sleep(typing_delay)
-
-    save_message(user_id, "assistant", reply)
-    await message.answer(reply)
-
-
-# --- АДАПТИВНЫЕ ПРОАКТИВНЫЕ СООБЩЕНИЯ ---
-async def proactive_loop(bot: Bot):
-    while True:
-        await asyncio.sleep(900)  # Проверка каждые 15 минут
-        try:
-            now_dt = datetime.utcnow()
-            # Мягкое окно по UTC, чтобы не долбить людей глубокой ночью (с 00:00 до 06:00 UTC)
-            if 0 <= now_dt.hour < 6:
-                continue
-
-            with sqlite3.connect(DB_PATH) as conn:
-                cur = conn.execute(
-                    """SELECT user_id, last_active, avg_gap_hours, msg_count
-                       FROM users
-                       WHERE proactive_sent = 0 AND last_active IS NOT NULL"""
-                )
-                candidates = cur.fetchall()
-
-            for uid, last_active_str, avg_gap, msg_count in candidates:
-                last_dt = _parse_iso(last_active_str)
-                if not last_dt:
-                    continue
-
-                elapsed_hours = (now_dt - last_dt).total_seconds() / 3600.0
-                threshold = compute_proactive_threshold_hours(
-                    float(avg_gap or 18.0), int(msg_count or 0)
-                )
-
-                if elapsed_hours >= threshold:
-                    msg = await generate_kai_reply(
-                        uid,
-                        extra_instruction=(
-                            "Собеседник давно не писал с учётом его обычного темпа общения. "
-                            "Напиши короткое, живое, ненавязчивое сообщение первым от лица друга: "
-                            "можно вспомнить деталь из прошлого разговора, спросить как дела или просто закинуть лёгкую мысль. Без формальностей и давления."
-                        ),
-                    )
-                    await bot.send_message(uid, msg)
-                    save_message(uid, "assistant", msg)
-                    with sqlite3.connect(DB_PATH) as conn:
-                        conn.execute(
-                            "UPDATE users SET proactive_sent = 1, last_active = ? WHERE user_id = ?",
-                            (now_dt.isoformat(), uid),
-                        )
-        except Exception as e:
-            logging.error(f"Proactive loop error: {e}")
+    await _run_turn(message.from_user.id, message.text or "")
 
 
 async def main():
+    global voice
     init_db()
+    kai_db.migrate()
+
     bot = Bot(token=BOT_TOKEN)
     dp = Dispatcher()
+
+    # Регистрируем команды модулей ДО основного роутера с F.text
+    kai_reminders.register(dp)
+    kai_stickers.register(dp)
     dp.include_router(router)
 
-    asyncio.create_task(proactive_loop(bot))
+    voice = Voice(
+        bot=bot,
+        client=ai_client,
+        model=MODEL_NAME,
+        build_system_prompt=build_system_prompt,
+        save_message=save_message,
+        history_limit=14,
+    )
+
+    asyncio.create_task(kai_proactive.proactive_loop(voice))
+    asyncio.create_task(kai_reminders.reminder_loop(voice))
     await dp.start_polling(bot)
 
 
